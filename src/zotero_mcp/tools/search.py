@@ -345,7 +345,11 @@ def search_items(
         "tagged 'methods' OR 'methodology' AND NOT tagged 'draft'. "
         "item_type: '-attachment' (default) excludes attachments; pass "
         "'journalArticle', 'book', etc. to filter. "
-        "limit: max results (default 10). "
+        "limit: max results (default 10); pass a larger number or null/None "
+        "to paginate beyond the old cap and return every match. "
+        "return_format: 'markdown' (default, rich metadata), 'keys' (just "
+        "item keys, one per line — token-cheap and ideal for chaining into "
+        "other tools), or 'json' (raw Zotero item data plus a count). "
         "collection_key: optional 8-char key to scope to a collection. "
         "Use zotero_get_tags to discover available tag names first. For "
         "free-text content search, use zotero_search_items or "
@@ -359,6 +363,7 @@ def search_by_tag(
     item_type: str = "-attachment",
     limit: int | str | None = 10,
     collection_key: str | None = None,
+    return_format: Literal["markdown", "keys", "json"] = "markdown",
     *,
     ctx: Context
 ) -> str:
@@ -377,12 +382,19 @@ def search_by_tag(
                 Have either "research" OR "important" tags, AND
                 Do NOT have the "draft" tag
         item_type: Type of items to search for. Use "-attachment" to exclude attachments.
-        limit: Maximum number of results to return
+        limit: Maximum number of results to return. Default 10. Pass a larger
+            value, or None, to paginate through every matching item instead of
+            stopping at the old single-request cap.
         collection_key: Optional collection key to scope the search to a specific collection
+        return_format: "markdown" (default) returns rich metadata, "keys"
+            returns only item keys (one per line — cheapest for token budget
+            and for chaining into other tools), "json" returns raw Zotero item
+            data with a count.
         ctx: MCP context
 
     Returns:
-        Markdown-formatted search results
+        Markdown, a newline-separated key list, or a JSON string depending on
+        return_format.
     """
     try:
         # Normalize tag across every wire shape clients produce (#237).
@@ -390,12 +402,17 @@ def search_by_tag(
         if not tag:
             return "Error: Tag cannot be empty"
 
+        if return_format not in {"markdown", "keys", "json"}:
+            return "Error: return_format must be 'markdown', 'keys', or 'json'"
+
         ctx.info(f"Searching Zotero for tag '{tag}'")
         zot = _client.get_zotero_client()
 
-        limit = _helpers._normalize_limit(limit, default=10)
+        limit = _helpers._normalize_limit_optional(limit)
 
-        # Search library-wide or scoped to a collection
+        # Search library-wide or scoped to a collection. Both paths paginate
+        # via _helpers._paginate (max_items=None fetches everything), so a
+        # large/None limit is no longer capped at a single request.
         if collection_key:
             try:
                 _col = zot.collection(collection_key)
@@ -408,14 +425,22 @@ def search_by_tag(
                 tag=tag, itemType=item_type, max_items=limit,
             )
         else:
-            zot.add_parameters(q="", tag=tag, itemType=item_type, limit=limit)
-            results = zot.items()
+            results = _helpers._paginate(
+                zot.items, q="", tag=tag, itemType=item_type, max_items=limit,
+            )
+
+        scope = f" in Collection {collection_key}" if collection_key else ""
+        header = f"Found {len(results)} items with tag: '{tag}'{scope}"
+
+        if return_format == "json":
+            return _helpers._render_items_json(results)
+        if return_format == "keys":
+            return _helpers._render_item_keys(results, header)
 
         if not results:
             return f"No items found with tag: '{tag}'"
 
         # Format results as markdown
-        scope = f" in Collection {collection_key}" if collection_key else ""
         output = [f"# Search Results for Tag: '{tag}'{scope}", ""]
 
         for i, item in enumerate(results, 1):
@@ -515,7 +540,11 @@ def search_by_citation_key(
         "join_mode: 'all' (AND, default) or 'any' (OR). "
         "sort_by: dateAdded, dateModified, title, creator, etc. "
         "sort_direction: 'asc' (default) or 'desc'. "
-        "limit: max results (default 50, max 500). "
+        "limit: max results (default 50); pass a larger number or null/None "
+        "to return every match (the whole library is scanned regardless). "
+        "return_format: 'markdown' (default, rich metadata), 'keys' (just "
+        "item keys, one per line — token-cheap and ideal for chaining into "
+        "other tools), or 'json' (raw Zotero item data plus a count). "
         "Example: zotero_advanced_search(conditions=[{'field': 'itemType', "
         "'operation': 'is', 'value': 'preprint'}, {'field': 'dateAdded', "
         "'operation': 'isAfter', 'value': '2026-03-22'}], "
@@ -528,7 +557,8 @@ def advanced_search(
     join_mode: Literal["all", "any"] = "all",
     sort_by: str | None = None,
     sort_direction: Literal["asc", "desc"] = "asc",
-    limit: int | str = 50,
+    limit: int | str | None = 50,
+    return_format: Literal["markdown", "keys", "json"] = "markdown",
     *,
     ctx: Context
 ) -> str:
@@ -543,11 +573,19 @@ def advanced_search(
         join_mode: Whether all conditions must match ("all") or any condition can match ("any")
         sort_by: Field to sort by (dateAdded, dateModified, title, creator, etc.)
         sort_direction: Direction to sort (asc or desc)
-        limit: Maximum number of results to return
+        limit: Maximum number of results to return. Default 50. Pass a larger
+            value, or None, to return every match — the whole library is
+            scanned and filtered client-side regardless of this value, which
+            only caps how many results are returned.
+        return_format: "markdown" (default) returns rich metadata, "keys"
+            returns only item keys (one per line — cheapest for token budget
+            and for chaining into other tools), "json" returns raw Zotero item
+            data with a count.
         ctx: MCP context
 
     Returns:
-        Markdown-formatted search results
+        Markdown, a newline-separated key list, or a JSON string depending on
+        return_format.
     """
     try:
         if isinstance(conditions, str):
@@ -565,7 +603,10 @@ def advanced_search(
         if join_mode not in {"all", "any"}:
             return "Error: join_mode must be either 'all' or 'any'"
 
-        limit = _helpers._normalize_limit(limit, default=50, max_val=500)
+        if return_format not in {"markdown", "keys", "json"}:
+            return "Error: return_format must be 'markdown', 'keys', or 'json'"
+
+        limit = _helpers._normalize_limit_optional(limit)
 
         ctx.info(f"Performing advanced search with {len(conditions)} conditions")
         zot = _client.get_zotero_client()
@@ -742,10 +783,21 @@ def advanced_search(
 
             results.sort(key=_sort_key, reverse=reverse)
 
+        total = len(results)
+        if limit is not None:
+            results = results[:limit]
+
+        header = f"Found {total} items matching the search criteria"
+        if limit is not None and total > len(results):
+            header += f" (showing first {len(results)})"
+
+        if return_format == "json":
+            return _helpers._render_items_json(results, total=total)
+        if return_format == "keys":
+            return _helpers._render_item_keys(results, header)
+
         if not results:
             return "No items found matching the search criteria."
-
-        results = results[:limit]
 
         output = ["# Advanced Search Results", ""]
         output.append(f"Found {len(results)} items matching the search criteria:")

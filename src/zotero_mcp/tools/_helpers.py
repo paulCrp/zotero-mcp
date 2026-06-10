@@ -46,6 +46,10 @@ def _paginate(zot_method, *args, max_items=None, **kwargs):
     Avoids zot.everything() which can cause RLock pickling in MCP contexts.
     Accepts the same positional and keyword arguments as the wrapped method,
     plus an optional max_items to cap the total results.
+
+    max_items is enforced as soon as it is reached — including when all
+    results fit in a single sub-page-size batch — so callers always get at
+    most max_items items.
     """
     items = []
     start = 0
@@ -55,12 +59,12 @@ def _paginate(zot_method, *args, max_items=None, **kwargs):
         if not batch:
             break
         items.extend(batch)
-        if len(batch) < page_size:
-            break
-        start += page_size
         if max_items and len(items) >= max_items:
             items = items[:max_items]
             break
+        if len(batch) < page_size:
+            break
+        start += page_size
     return items
 
 
@@ -239,6 +243,49 @@ def _normalize_limit(limit: int | str | None, default: int = 10, max_val: int = 
     if isinstance(limit, str):
         limit = int(limit)
     return max(1, min(limit, max_val))
+
+
+def _normalize_limit_optional(limit: int | str | None) -> int | None:
+    """Coerce *limit* to a positive int, or ``None`` meaning "no cap / fetch all".
+
+    Unlike :func:`_normalize_limit`, there is no upper bound — it is for tools
+    that paginate to exhaustion. An explicit ``None`` returns ``None``
+    (unlimited); any int/str is parsed and floored at 1. Callers supply their
+    own default via the function signature, so "argument omitted" never reaches
+    here as ``None``.
+    """
+    if limit is None:
+        return None
+    if isinstance(limit, str):
+        limit = int(limit)
+    return max(1, limit)
+
+
+def _render_item_keys(items: list[dict], header: str) -> str:
+    """Render *items* as a header line followed by one item key per line.
+
+    The token-cheap ``return_format="keys"`` output shared by the search
+    tools. Returns just *header* when there are no keys.
+    """
+    keys = [it.get("key", "") for it in items if it.get("key")]
+    if not keys:
+        return header
+    return "\n".join([header, ""] + keys)
+
+
+def _render_items_json(items: list[dict], total: int | None = None) -> str:
+    """Render *items* as a JSON string of their raw Zotero ``data`` payloads.
+
+    Shared ``return_format="json"`` output for the search tools. ``total``
+    defaults to ``len(items)``; pass it explicitly when *items* has already
+    been truncated by a limit and the caller knows the pre-truncation count.
+    """
+    payload = {
+        "count": total if total is not None else len(items),
+        "returned": len(items),
+        "items": [it.get("data", {}) for it in items],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def _normalize_str_list_input(value, field_name="value"):
