@@ -769,6 +769,197 @@ def advanced_search(
         return f"Error in advanced search: {str(e)}"
 
 
+def _item_type_filter(item_types: list[str] | None):
+    """Build a predicate that decides whether an itemType passes *item_types*.
+
+    Each entry in *item_types* is either an include (e.g. "journalArticle") or
+    an exclude with a leading "-" (e.g. "-note", "-attachment"). An item passes
+    when it matches at least one include (or there are no includes) AND matches
+    none of the excludes. Returns a callable ``str -> bool``. With no filter
+    (``None`` or empty) every type passes.
+    """
+    includes: set[str] = set()
+    excludes: set[str] = set()
+    for entry in item_types or []:
+        entry = str(entry).strip()
+        if not entry:
+            continue
+        if entry.startswith("-"):
+            excludes.add(entry[1:].strip())
+        else:
+            includes.add(entry)
+
+    def _passes(item_type: str) -> bool:
+        if item_type in excludes:
+            return False
+        if includes and item_type not in includes:
+            return False
+        return True
+
+    return _passes
+
+
+@mcp.tool(
+    name="zotero_find_items_missing_tags",
+    description=(
+        "Find items that are MISSING ALL of the given tags — i.e. items "
+        "carrying NONE of them. Built for library audit / maintenance "
+        "workflows such as 'which items have not yet been tagged with any of "
+        "info:v, info:-, info:x?'. "
+        "This is NOT the same as Zotero's 'tag isNot X' / 'doesNotContain X' "
+        "conditions, which Zotero evaluates per individual tag: an item tagged "
+        "['foo', 'info:v'] wrongly satisfies 'tag isNot info:v' because its "
+        "'foo' tag passes. This tool instead filters in Python on the whole "
+        "tag SET, so an item is returned only when it shares no tag with the "
+        "given list. "
+        "Scans the WHOLE library (or a single collection) with full "
+        "pagination — no 500-item cap. "
+        "tags: list of tag strings the item must NOT have any of (also accepts "
+        "a JSON-string list or comma-separated string). "
+        "item_types: optional list to filter by type; '-note' / '-attachment' "
+        "exclude those types, a bare type like 'journalArticle' includes only "
+        "that type. Omit to scan every type. "
+        "collection_key: optional 8-char key to scope to one collection. "
+        "return_format: 'keys' (default — just the item keys, one per line, "
+        "token-cheap and ideal for chaining into other tools), 'markdown' "
+        "(rich metadata like the other search tools), or 'json' (raw Zotero "
+        "item data plus a count). "
+        "limit: optional cap on the number of returned items (None = all "
+        "matches). The response always starts with the total count. "
+        "Example: zotero_find_items_missing_tags(tags=['info:v', 'info:-', "
+        "'info:x'], item_types=['-note', '-attachment'])."
+    )
+)
+@with_zotero_api_lock
+def find_items_missing_tags(
+    tags: list[str] | str,
+    item_types: list[str] | str | None = None,
+    collection_key: str | None = None,
+    return_format: Literal["keys", "markdown", "json"] = "keys",
+    limit: int | str | None = None,
+    *,
+    ctx: Context
+) -> str:
+    """
+    Find items that have none of the given tags.
+
+    Unlike Zotero's native ``tag isNot``/``doesNotContain`` conditions — which
+    are evaluated per individual tag and therefore match an item as long as ANY
+    one of its tags satisfies the condition — this tool compares the item's
+    whole tag set against ``tags`` and keeps only items whose tag set is
+    disjoint from it. That makes it the correct way to answer "which items have
+    none of these tags?" for library-audit workflows.
+
+    Args:
+        tags: Tags the item must NOT carry any of. Accepts ["a", "b"], a bare
+            string "a", a JSON-string list '["a", "b"]', or a comma-separated
+            string "a, b".
+        item_types: Optional type filter. Entries with a leading "-" exclude a
+            type ("-note", "-attachment"); bare entries include only those
+            types ("journalArticle"). None/empty scans every item type.
+        collection_key: Optional collection key to scope the scan to a single
+            collection instead of the whole library.
+        return_format: "keys" (default) returns only item keys (one per line —
+            cheapest for token budget and for chaining into other tools),
+            "markdown" returns rich metadata, "json" returns raw Zotero item
+            data with a count.
+        limit: Optional maximum number of items to return after filtering.
+            None returns every matching item.
+        ctx: MCP context
+
+    Returns:
+        A string whose first line reports the total count, followed by the
+        item keys, markdown, or JSON depending on return_format.
+    """
+    try:
+        tags = _helpers._normalize_str_list_input(tags, field_name="tags")
+        if not tags:
+            return "Error: At least one tag must be provided"
+
+        item_types = _helpers._normalize_str_list_input(item_types, field_name="item_types")
+
+        if return_format not in {"keys", "markdown", "json"}:
+            return "Error: return_format must be 'keys', 'markdown', or 'json'"
+
+        max_results = (
+            _helpers._normalize_limit(limit, default=0, max_val=1_000_000)
+            if limit is not None
+            else None
+        )
+
+        zot = _client.get_zotero_client()
+
+        scope = ""
+        if collection_key:
+            try:
+                _col = zot.collection(collection_key)
+            except Exception:
+                _col = None
+            if not _col or _col.get("key") != collection_key:
+                return (
+                    f"Collection not found: '{collection_key}'. Use "
+                    "zotero_get_collections or zotero_search_collections to find "
+                    "valid collection keys."
+                )
+            scope = f" in collection {collection_key}"
+            ctx.info(f"Scanning collection {collection_key} for items missing tags {tags}")
+            all_items = _helpers._paginate(zot.collection_items, collection_key)
+        else:
+            ctx.info(f"Scanning library for items missing tags {tags}")
+            all_items = _helpers._paginate(zot.items)
+
+        target_tags = set(tags)
+        type_passes = _item_type_filter(item_types)
+
+        matches: list[dict] = []
+        for item in all_items:
+            data = item.get("data", {})
+            if not type_passes(data.get("itemType", "")):
+                continue
+            item_tags = {
+                str(t.get("tag", "")).strip()
+                for t in (data.get("tags") or [])
+                if isinstance(t, dict) and str(t.get("tag", "")).strip()
+            }
+            if item_tags.isdisjoint(target_tags):
+                matches.append(item)
+
+        total = len(matches)
+        if max_results is not None:
+            matches = matches[:max_results]
+
+        tags_display = ", ".join(tags)
+        header = f"Found {total} items missing all of [{tags_display}]{scope}"
+        if max_results is not None and total > len(matches):
+            header += f" (showing first {len(matches)})"
+
+        if return_format == "json":
+            payload = {
+                "count": total,
+                "returned": len(matches),
+                "tags": tags,
+                "items": [item.get("data", {}) for item in matches],
+            }
+            return json.dumps(payload, ensure_ascii=False, indent=2)
+
+        if not matches:
+            return header
+
+        if return_format == "keys":
+            keys = [item.get("key", "") for item in matches if item.get("key")]
+            return "\n".join([header, ""] + keys)
+
+        # return_format == "markdown"
+        output = [f"# {header}", ""]
+        for i, item in enumerate(matches, 1):
+            output.extend(_utils.format_item_result(item, index=i))
+        return _helpers._prepend_size_warning("\n".join(output))
+
+    except Exception as e:
+        ctx.error(f"Error finding items missing tags: {str(e)}")
+        return f"Error finding items missing tags: {str(e)}"
+
+
 @mcp.tool(
     name="zotero_semantic_search",
     description=(

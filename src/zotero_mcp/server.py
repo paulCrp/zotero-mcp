@@ -62,6 +62,7 @@ from zotero_mcp.tools.search import (  # noqa: F401
     search_by_tag,
     search_by_citation_key,
     advanced_search,
+    find_items_missing_tags,
     semantic_search,
     update_search_database,
     get_search_database_status,
